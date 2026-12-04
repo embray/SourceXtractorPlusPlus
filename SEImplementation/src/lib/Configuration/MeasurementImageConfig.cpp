@@ -32,8 +32,9 @@
 #include <Pyston/GIL.h>
 
 #include <SEFramework/Image/BufferedImage.h>
+#include <SEFramework/Image/ImageFileReader.h>
+#include <SEFramework/Image/ImageSource.h>
 #include <SEFramework/Image/ProcessedImage.h>
-#include <SEFramework/FITS/FitsImageSource.h>
 
 #include <SEFramework/CoordinateSystem/WCS.h>
 #include <SEImplementation/Configuration/WeightImageConfig.h>
@@ -45,7 +46,6 @@
 
 using namespace Euclid::Configuration;
 namespace fs = boost::filesystem;
-namespace py = boost::python;
 
 namespace SourceXtractor {
 
@@ -81,8 +81,8 @@ void validateImagePaths(const PyMeasurementImage& image) {
 }
 
 std::shared_ptr<MeasurementImage> createMeasurementImage(
-    std::shared_ptr<FitsImageSource> fits_image_source, double flux_scale) {
-  std::shared_ptr<MeasurementImage> image = BufferedImage<DetectionImage::PixelType>::create(fits_image_source);
+    std::shared_ptr<ImageSource> image_source, double flux_scale) {
+  std::shared_ptr<MeasurementImage> image = BufferedImage<DetectionImage::PixelType>::create(image_source);
   if (flux_scale != 1.) {
     image = MultiplyImage<MeasurementImage::PixelType>::create(image, flux_scale);
   }
@@ -97,6 +97,33 @@ WeightImageConfig::WeightType getWeightType(const std::string& type_string, cons
   }
 
   return weight_type_map[weight_type_name];
+}
+
+/**
+ * Open one image from a file, by name if one was given and by index otherwise
+ *
+ * `wcs_name` is passed on for formats (i.e. ASDF) that can hold several coordinate systems;
+ * ImageFileReader warns and ignores it for the rest, though it might be good if we could
+ * make this optional, or specified elsewhere later.
+ */
+std::shared_ptr<ImageSource> openImage(const std::string& filename,
+                                       const ImageSelector& selector,
+                                       const std::string& wcs_name) {
+  auto reader = ImageFileReader::create(filename);
+
+  if (!wcs_name.empty()) {
+    reader->setWcsName(wcs_name);
+  }
+
+  if (selector.isName()) {
+    return reader->get(selector.getName(), ImageTile::FloatImage);
+  }
+
+  if (selector.isIndex()) {
+    return reader->get(selector.getIndex(), ImageTile::FloatImage);
+  }
+
+  return reader->get(ImageTile::FloatImage);
 }
 
 std::shared_ptr<WeightImage> createWeightMap(const PyMeasurementImage& py_image) {
@@ -117,8 +144,8 @@ std::shared_ptr<WeightImage> createWeightMap(const PyMeasurementImage& py_image)
     throw Elements::Exception() << "Please give an appropriate weight type for image: " << py_image.weight_file;
   }
 
-  auto weight_image_source =
-      std::make_shared<FitsImageSource>(py_image.weight_file, py_image.weight_hdu+1, ImageTile::FloatImage);
+  auto weight_image_source = openImage(py_image.weight_file, py_image.weight,
+                                       py_image.wcs);
   std::shared_ptr<WeightImage> weight_map = BufferedImage<WeightImage::PixelType>::create(weight_image_source);
   if (py_image.is_data_cube) {
     weight_image_source->setLayer(py_image.weight_layer);
@@ -151,7 +178,7 @@ WeightImage::PixelType extractWeightThreshold(const PyMeasurementImage& py_image
         } else {
           threshold = std::numeric_limits<WeightImage::PixelType>::max();
         }
-        break; 
+        break;
   }
   return threshold;
 }
@@ -166,8 +193,10 @@ void MeasurementImageConfig::initialize(const UserValues&) {
       PyMeasurementImage& py_image = p.second;
       validateImagePaths(py_image);
 
-      logger.debug() << "Loading measurement image: " << py_image.file << " HDU: " << py_image.image_hdu;
-      logger.debug() << "\tWeight: " << py_image.weight_file << " HDU: " << py_image.weight_hdu;
+      logger.debug() << "Loading measurement image: " << py_image.file
+                     << " image: " << py_image.image.toString();
+      logger.debug() << "\tWeight: " << py_image.weight_file
+                     << " image: " << py_image.weight.toString();
       logger.debug() << "\tWeight threshold: " << py_image.weight_threshold << " hasThreshold: " << py_image.has_weight_threshold;
       logger.debug() << "\tPSF: " << py_image.psf_file << " HDU: " << py_image.psf_hdu;
       logger.debug() << "\tGain: " << py_image.gain;
@@ -185,15 +214,20 @@ void MeasurementImageConfig::initialize(const UserValues&) {
       info.m_image_layer = py_image.image_layer;
       info.m_weight_layer = py_image.weight_layer;
 
-      auto fits_image_source =
-          std::make_shared<FitsImageSource>(py_image.file, py_image.image_hdu+1, ImageTile::FloatImage);
+      auto image_source = openImage(py_image.file, py_image.image, py_image.wcs);
 
       if (py_image.is_data_cube) {
-        fits_image_source->setLayer(py_image.image_layer);
+        image_source->setLayer(py_image.image_layer);
       }
 
-      info.m_measurement_image = createMeasurementImage(fits_image_source, py_image.flux_scale);
-      info.m_coordinate_system = std::make_shared<WCS>(*fits_image_source);
+      info.m_measurement_image = createMeasurementImage(image_source, py_image.flux_scale);
+      info.m_coordinate_system = image_source->getCoordinateSystem();
+
+      if (!info.m_coordinate_system) {
+        logger.warn() << "No coordinate system information on measurement image " << py_image.file
+                      << "; using an identity WCS";
+        info.m_coordinate_system = std::make_shared<WCS>(WCS::identity(2));
+      }
 
       info.m_gain = py_image.gain / flux_scale;
       info.m_saturation_level = py_image.saturation * flux_scale;
@@ -216,9 +250,8 @@ void MeasurementImageConfig::initialize(const UserValues&) {
 
       info.m_weight_type = getWeightType(py_image.weight_type, py_image.weight_file);
 
-      info.m_image_hdu = py_image.image_hdu + 1;
+      info.m_image = py_image.image;
       info.m_psf_hdu = py_image.psf_hdu + 1;
-      info.m_weight_hdu = py_image.weight_hdu + 1;
 
       info.m_psf_renormalize = py_image.psf_renormalize;
 
@@ -254,7 +287,8 @@ void MeasurementImageConfig::initialize(const UserValues&) {
 
       0, // id
 
-      1,1,1, // HDUs
+      ImageSelector{}, // the detection image, so nothing to select
+      1, // psf_hdu
 
       false, // is_data_cube
       0, // image_layer

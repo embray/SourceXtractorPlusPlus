@@ -31,9 +31,11 @@
 
 #include <boost/lexical_cast.hpp>
 
+#include <ElementsKernel/Exception.h>
+
 #include "FilePool/FileManager.h"
 #include "SEFramework/CoordinateSystem/CoordinateSystem.h"
-#include "SEFramework/Image/ImageSourceWithMetadata.h"
+#include "SEFramework/Image/ImageSource.h"
 #include "SEFramework/FITS/FitsFile.h"
 #include "SEUtils/VariantCast.h"
 
@@ -45,8 +47,19 @@ using Euclid::FilePool::FileHandler;
 
 class FitsImageSource : public ImageSource, public std::enable_shared_from_this<ImageSource> {
 public:
+  /**
+   * Exception thrown when opening the file with or switching to an HDU that does not
+   * exist.
+   */
+  class UnknownHduException : public Elements::Exception {};
 
   static std::shared_ptr<FileManager> getFileManager(unsigned int max_open_files = 500);
+
+  /**
+   * Exception thrown when opening the file with or switching to an HDU that does not contain
+   * an image array.
+   */
+  class InvalidHduTypeException : public Elements::Exception {};
 
   /**
    * Constructor
@@ -58,7 +71,13 @@ public:
    */
   explicit FitsImageSource(const std::string& filename, int hdu_number = 0,
                   ImageTile::ImageType image_type = ImageTile::AutoType,
-                  std::shared_ptr<FileManager> manager = getFileManager());
+                  std::shared_ptr<FileManager> manager = getFileManager()) :
+    FitsImageSource(filename, hdu_number, std::nullopt, image_type, std::move(manager)) {}
+
+  explicit FitsImageSource(const std::string& filename, const std::string& extname,
+                  ImageTile::ImageType image_type = ImageTile::AutoType,
+                  std::shared_ptr<FileManager> manager = getFileManager()) :
+    FitsImageSource(filename, 0, extname, image_type, std::move(manager)) {}
 
   FitsImageSource(const std::string& filename, int width, int height,
                   ImageTile::ImageType image_type,
@@ -83,16 +102,17 @@ public:
     return m_height;
   }
 
-  /// Returns the depth of the image in pixels
-  int getDepth() const {
+  /// Returns the number of layers of a data cube (NAXIS = 3, even with one layer), or 0 if this is not one
+  int getDepth() const override {
     return m_depth;
   }
 
   /**
    * Select a zero-based cube layer; throws if it is outside [0, getDepth()).
+   * A two-dimensional image accepts only layer 0, its one plane.
    * Select the layer before creating buffered views: their cache keys do not include the layer.
    */
-  void setLayer(int layer);
+  void setLayer(int layer) override;
 
   std::shared_ptr<ImageTile> getImageTile(int x, int y, int width, int height) const override;
 
@@ -100,10 +120,9 @@ public:
 
   template<typename TT>
   bool readFitsKeyword(const std::string& header_keyword, TT& out_value) const {
-    auto& headers = getMetadata();
-    auto i = headers.find(header_keyword);
-    if (i != headers.end()) {
-      out_value = VariantCast<TT>(i->second.m_value);
+    auto value = getMetadata()->getAs<TT>(header_keyword);
+    if (value) {
+      out_value = *value;
       return true;
     }
     return false;
@@ -119,12 +138,19 @@ public:
 
   std::unique_ptr<std::vector<char>> getFitsHeaders(int& number_of_records) const;
 
-  const std::map<std::string, MetadataEntry>& getMetadata() const override;
+  std::shared_ptr<CoordinateSystem> getCoordinateSystem() const override;
+
+  std::shared_ptr<const Metadata> getMetadata() const override;
 
   void setMetadata(const std::string& key, const MetadataEntry& value) override;
 
 private:
+  FitsImageSource(const std::string& filename, int hdu_number,
+                  std::optional<std::string> extname,
+                  ImageTile::ImageType image_type,
+                  std::shared_ptr<FileManager> manager);
   void switchHdu(fitsfile *fptr, int hdu_number) const;
+  void switchHdu(fitsfile *fptr, const std::string& extname) const;
 
   int getDataType() const;
 
@@ -138,7 +164,7 @@ private:
 
   int m_width;
   int m_height;
-  int m_depth = 1;
+  int m_depth = 0;
   ImageTile::ImageType m_image_type;
 
   int m_current_layer = 0;

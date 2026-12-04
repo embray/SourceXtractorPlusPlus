@@ -21,7 +21,7 @@
 
 namespace SourceXtractor {
 
-PyFitsFile::PyFitsFile(const std::string& filename) : m_filename(filename) {
+PyFitsFile::PyFitsFile(const std::string& filename) : PyImageFile(filename) {
   m_file = std::make_shared<FitsFile>(filename, false);
 }
 
@@ -35,8 +35,19 @@ std::vector<int> PyFitsFile::getImageHdus() const {
   return v;
 }
 
-std::vector<int> PyFitsFile::getDimensions(int hdu) const {
-  return m_file->getDimensions(hdu+1);
+Dimensions PyFitsFile::getDimensions(int hdu) const {
+  // Reported in FITS axis order, which this interface has always used
+  auto naxes = m_file->getDimensions(hdu+1);
+  return {naxes.at(0), naxes.at(1), naxes.size() > 2 ? naxes.at(2) : 0, AxisOrder::XY};
+}
+
+
+std::shared_ptr<const Metadata> PyFitsFile::getMetadata(const ImageSelector& selector) const {
+  if (selector.isIndex()) {
+    return std::make_shared<const MapMetadata>(m_file->getHDUHeaders(selector.getIndex() + 1));
+  }
+
+  return PyImageFile::getMetadata(selector);
 }
 
 

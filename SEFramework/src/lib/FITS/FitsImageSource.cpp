@@ -24,7 +24,9 @@
 
 #include "SEFramework/FITS/FitsImageSource.h"
 
+#include "SEFramework/CoordinateSystem/WCS.h"
 #include "SEFramework/FITS/FitsFile.h"
+#include "SEFramework/FITS/FitsWcsSerializable.h"
 #include "SEUtils/VariantCast.h"
 #include <AlexandriaKernel/memory_tools.h>
 #include <FilePool/LRUFileManager.h>
@@ -35,9 +37,8 @@
 #include <boost/filesystem/operations.hpp>
 #include <boost/filesystem/path.hpp>
 #include <boost/regex.hpp>
-#include <fstream>
+#include <algorithm>
 #include <iomanip>
-#include <numeric>
 #include <string>
 
 namespace SourceXtractor {
@@ -69,7 +70,7 @@ ImageTile::ImageType convertImageType(int bitpix) {
     image_type = ImageTile::LongLongImage;
     break;
   default:
-    throw Elements::Exception() << "Unsupported FITS image type: " << bitpix;
+    throw FitsImageSource::InvalidHduTypeException() << "Unsupported FITS image type: " << bitpix;
   }
 
   return image_type;
@@ -78,6 +79,7 @@ ImageTile::ImageType convertImageType(int bitpix) {
 }
 
 FitsImageSource::FitsImageSource(const std::string& filename, int hdu_number,
+                                 std::optional<std::string> extname,
                                  ImageTile::ImageType image_type,
                                  std::shared_ptr<FileManager> manager)
     : m_filename(filename)
@@ -91,27 +93,33 @@ FitsImageSource::FitsImageSource(const std::string& filename, int hdu_number,
   auto acc = m_handler->getAccessor<FitsFile>();
   auto fptr = acc->m_fd.getFitsFilePtr();
 
-  if (m_hdu_number <= 0) {
+  if (m_hdu_number <= 0 && !extname) {
     if (fits_get_hdu_num(fptr, &m_hdu_number) < 0) {
-      throw Elements::Exception() << "Can't get the active HDU from the FITS file: " << filename;
+      throw UnknownHduException() << "Can't get the active HDU from the FITS file: " << filename;
     }
-  }
-  else {
+  } else if (extname) {
+    switchHdu(fptr, *extname);
+    if (fits_get_hdu_num(fptr, &m_hdu_number) < 0) {
+      throw UnknownHduException() << "Can't get the active HDU from the FITS file: " << filename;
+    }
+  } else {
     switchHdu(fptr, m_hdu_number);
   }
 
+  // maxdim 3, or naxes[2] is left untouched and the depth of a data cube
+  // reads back as the 1 it was initialised to
   fits_get_img_param(fptr, 3, &bitpix, &naxis, naxes, &status);
   if (status != 0 || (naxis != 2 && naxis != 3)) {
     char error_message[32];
     fits_get_errstatus(status, error_message);
-    throw Elements::Exception()
+    throw InvalidHduTypeException()
         << "Can't find 2D image or data cube in FITS file: " << filename << "[" << m_hdu_number << "]"
         << " status: " << status << " = " << error_message;
   }
 
   m_width = naxes[0];
   m_height = naxes[1];
-  m_depth = naxis >= 3 ? naxes[2] : 1;
+  m_depth = naxis == 3 ? naxes[2] : 0;
 
   if (image_type < 0) {
     m_image_type = convertImageType(bitpix);
@@ -161,15 +169,25 @@ FitsImageSource::FitsImageSource(const std::string& filename, int width, int hei
     if (fits_get_hdu_num(fptr, &m_hdu_number) < 0) {
       char error_message[32];
       fits_get_errstatus(status, error_message);
-      throw Elements::Exception() << "Can't get the active HDU from the FITS file: " << filename
+      throw UnknownHduException() << "Can't get the active HDU from the FITS file: " << filename
           << " status: " << status << " = " << error_message;
     }
 
     int hdutype = 0;
     fits_movabs_hdu(fptr, m_hdu_number, &hdutype, &status);
 
-    if (coord_system) {
-      auto headers = coord_system->getFitsHeaders();
+    // Coordinate systems with no FITS representation (e.g. a GWCS from an ASDF
+    // file) don't implement FitsWcsSerializable; the image is written without
+    // WCS cards in that case.
+    auto serializable = std::dynamic_pointer_cast<const FitsWcsSerializable>(coord_system);
+
+    if (coord_system && !serializable) {
+      logger.warn() << "Coordinate system cannot be represented as FITS headers; writing "
+          << filename << " without WCS information";
+    }
+
+    if (serializable) {
+      auto headers = serializable->getFitsHeaders();
       for (const auto& h : headers) {
         std::ostringstream padded_key, serializer;
         padded_key << std::setw(8) << std::left << h.first;
@@ -270,29 +288,49 @@ void FitsImageSource::switchHdu(fitsfile *fptr, int hdu_number) const {
   if (status != 0) {
     char error_message[32];
     fits_get_errstatus(status, error_message);
-    throw Elements::Exception() << "Could not switch to HDU # " << hdu_number << " in file " << m_filename
+    throw UnknownHduException() << "Could not switch to HDU # " << hdu_number << " in file " << m_filename
         << " status: " << status << " = " << error_message;
   }
   if (hdu_type != IMAGE_HDU) {
-    throw Elements::Exception() << "Trying to access non-image HDU in file " << m_filename;
+    throw InvalidHduTypeException() << "Trying to access non-image HDU in file " << m_filename;
   }
 }
 
+
+void FitsImageSource::switchHdu(fitsfile *fptr, const std::string& extname) const {
+  int status = 0;
+
+  fits_movnam_hdu(fptr, IMAGE_HDU, const_cast<char *>(extname.c_str()), 0, &status);
+
+  if (status != 0) {
+    char error_message[32];
+    fits_get_errstatus(status, error_message);
+    throw UnknownHduException() << "Could not switch to HDU with EXTNAME " << extname << " in file " << m_filename
+        << " status: " << status << " = " << error_message;
+  }
+}
+
+
 void FitsImageSource::setLayer(int layer) {
-  if (layer < 0 || layer >= m_depth) {
+  if (layer < 0 || layer >= std::max(m_depth, 1)) {
     throw Elements::Exception() << "Trying to access an inexistent data cube layer (" << layer << ") in " << m_filename;
   }
   m_current_layer = layer;
 }
 
+std::shared_ptr<CoordinateSystem> FitsImageSource::getCoordinateSystem() const {
+  int number_of_records = 0;
+  auto headers = getFitsHeaders(number_of_records);
+
+  return WCS::fromFitsHeaders(&(*headers)[0], number_of_records);
+}
+
+
 std::unique_ptr<std::vector<char>> FitsImageSource::getFitsHeaders(int& number_of_records) const {
   number_of_records = 0;
   std::string records;
 
-  auto& headers = getMetadata();
-  for (const auto& record : headers) {
-    const auto& key = record.first;
-
+  getMetadata()->forEach([&](const std::string& key, const MetadataEntry& entry) {
     std::string record_string(key);
     if (record_string.size() > 8) {
       throw Elements::Exception() << "FITS keyword longer than 8 characters";
@@ -301,11 +339,11 @@ std::unique_ptr<std::vector<char>> FitsImageSource::getFitsHeaders(int& number_o
       record_string += std::string(8 - record_string.size(), ' ');
     }
 
-    if (headers.at(key).m_value.type() == typeid(std::string)) {
-      record_string += "= '" + VariantCast<std::string>(headers.at(key).m_value) + "'";
+    if (entry.m_value.type() == typeid(std::string)) {
+      record_string += "= '" + VariantCast<std::string>(entry.m_value) + "'";
     }
     else {
-      record_string += "= " + VariantCast<std::string>(headers.at(key).m_value);
+      record_string += "= " + VariantCast<std::string>(entry.m_value);
     }
 
     if (record_string.size() > 80) {
@@ -319,7 +357,8 @@ std::unique_ptr<std::vector<char>> FitsImageSource::getFitsHeaders(int& number_o
 
     records += record_string;
     number_of_records++;
-  }
+    return true;
+  });
 
   std::string record_string("END");
   record_string += std::string(80 - record_string.size(), ' ');
@@ -330,9 +369,13 @@ std::unique_ptr<std::vector<char>> FitsImageSource::getFitsHeaders(int& number_o
   return buffer;
 }
 
-const std::map<std::string, MetadataEntry>& FitsImageSource::getMetadata() const {
+std::shared_ptr<const Metadata> FitsImageSource::getMetadata() const {
+  // A copy, not a view: the headers live in a FitsFile owned by the file pool,
+  // which may close and reopen the file underneath us.  FITS headers are at most
+  // a few hundred entries, so copying them is cheap enough to be worth the
+  // lifetime guarantee the interface promises.
   auto acc = m_handler->getAccessor<FitsFile>();
-  return acc->m_fd.getHDUHeaders(m_hdu_number);
+  return std::make_shared<const MapMetadata>(acc->m_fd.getHDUHeaders(m_hdu_number));
 }
 
 void FitsImageSource::setMetadata(const std::string& key, const MetadataEntry& value) {

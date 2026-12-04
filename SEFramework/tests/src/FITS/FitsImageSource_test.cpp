@@ -28,17 +28,37 @@
 
 #include "SEFramework/Image/WriteableBufferedImage.h"
 #include "SEFramework/Image/ImageAccessor.h"
+#include "SEFramework/CoordinateSystem/CoordinateSystem.h"
+#include "SEFramework/CoordinateSystem/WCS.h"
 #include "SEFramework/FITS/FitsImageSource.h"
 
 using namespace SourceXtractor;
 
 struct FitsImageSourceFixture {
-  std::string mhdu_path, primary_path;
+  std::string mhdu_path, primary_path, wcs_path, cube_path;
   Elements::TempFile temp_path;
 
   FitsImageSourceFixture() : temp_path("FitsImageSource_test_%%%%%%.fits") {
     mhdu_path = Elements::getAuxiliaryPath("multiple_hdu.fits").native();
     primary_path = Elements::getAuxiliaryPath("with_primary.fits").native();
+    wcs_path = Elements::getAuxiliaryPath("wcs_header.fits").native();
+    cube_path = Elements::getAuxiliaryPath("cube.fits").native();
+  }
+};
+
+/**
+ * A CoordinateSystem with no FITS representation, i.e. one that does not
+ * implement FitsWcsSerializable.  Stands in for GWCS, which is only available
+ * when built against libasdf-gwcs.
+ */
+class NonSerializableCoordinateSystem : public CoordinateSystem {
+public:
+  WorldCoordinate imageToWorld(ImageCoordinate image_coordinate) const override {
+    return WorldCoordinate(image_coordinate.m_x, image_coordinate.m_y);
+  }
+
+  ImageCoordinate worldToImage(WorldCoordinate world_coordinate) const override {
+    return ImageCoordinate(world_coordinate.m_alpha, world_coordinate.m_delta);
   }
 };
 
@@ -48,16 +68,105 @@ BOOST_AUTO_TEST_SUITE(FitsImageSource_test)
 
 //-----------------------------------------------------------------------------
 
+/**
+ * The data cube fixture, whose three axes are all different lengths
+ *
+ *
+ * Every other test image was square, 2-D which before this test was added
+ * obscured the fact that the depth of image cubes was not set properly.
+ */
+BOOST_FIXTURE_TEST_CASE(cube_dimensions_test, FitsImageSourceFixture) {
+  auto img_src = std::make_shared<FitsImageSource>(cube_path, 0, ImageTile::FloatImage);
+  BOOST_CHECK_EQUAL(img_src->getWidth(), 5);
+  BOOST_CHECK_EQUAL(img_src->getHeight(), 4);
+
+  // fits_get_img_param used to be asked for only two axes, leaving this to
+  // return 1
+  BOOST_CHECK_EQUAL(img_src->getDepth(), 3);
+}
+
+//-----------------------------------------------------------------------------
+
+/// setLayer picks which layer the tiles come from
+BOOST_FIXTURE_TEST_CASE(cube_set_layer_test, FitsImageSourceFixture) {
+  auto img_src = std::make_shared<FitsImageSource>(cube_path, 0, ImageTile::FloatImage);
+
+  for (int layer = 0; layer < 3; layer++) {
+    img_src->setLayer(layer);
+    auto tile = img_src->getImageTile(0, 0, 5, 4);
+    BOOST_CHECK_CLOSE(tile->getValue<SeFloat>(0, 0), layer * 100.f, 1e-8);
+    BOOST_CHECK_CLOSE(tile->getValue<SeFloat>(4, 3), layer * 100.f + 34.f, 1e-8);
+  }
+}
+
+//-----------------------------------------------------------------------------
+
+/// The bounds check was written with && and so could never be satisfied
+BOOST_FIXTURE_TEST_CASE(cube_rejects_a_missing_layer_test, FitsImageSourceFixture) {
+  auto img_src = std::make_shared<FitsImageSource>(cube_path, 0, ImageTile::FloatImage);
+  img_src->setLayer(2);
+  BOOST_CHECK_THROW(img_src->setLayer(3), Elements::Exception);
+  BOOST_CHECK_THROW(img_src->setLayer(-1), Elements::Exception);
+
+  // A rejected layer leaves the selected one in place
+  BOOST_CHECK_CLOSE(img_src->getImageTile(0, 0, 1, 1)->getValue<SeFloat>(0, 0), 200.f, 1e-8);
+}
+
+//-----------------------------------------------------------------------------
+
+/// A plain two-dimensional image is not a data cube
+BOOST_FIXTURE_TEST_CASE(depth_is_zero_without_a_cube_test, FitsImageSourceFixture) {
+  auto img_src = std::make_shared<FitsImageSource>(primary_path, 0, ImageTile::FloatImage);
+  BOOST_CHECK_EQUAL(img_src->getDepth(), 0);
+}
+
+//-----------------------------------------------------------------------------
+
 BOOST_FIXTURE_TEST_CASE(default_is_primary_test, FitsImageSourceFixture) {
   auto img_src = std::make_shared<FitsImageSource>(primary_path, 0, ImageTile::FloatImage);
   BOOST_CHECK_EQUAL(img_src->getHeight(), 1);
   BOOST_CHECK_EQUAL(img_src->getWidth(), 1);
   BOOST_CHECK_CLOSE(img_src->getImageTile(0, 0, 1, 1)->getValue<SeFloat>(0, 0), 1024.44f, 1e-8);
-  auto metadata = img_src->getMetadata();
-  BOOST_CHECK_EQUAL(boost::get<double>(metadata["GAIN"].m_value), 42);
-  BOOST_CHECK_EQUAL(metadata["GAIN"].m_extra["comment"], "ADU");
-  BOOST_CHECK_EQUAL(boost::get<std::string>(metadata["STRF"].m_value), "A string 'header'");
-  BOOST_CHECK_EQUAL(metadata["STRF"].m_extra["comment"], "Some random stuff");
+}
+
+//-----------------------------------------------------------------------------
+
+BOOST_FIXTURE_TEST_CASE(read_metadata_test, FitsImageSourceFixture) {
+  auto metadata = FitsImageSource(primary_path, 0, ImageTile::FloatImage).getMetadata();
+
+  // Reading the variant out of the entry, and the typed shorthand for it
+  BOOST_CHECK_EQUAL(boost::get<double>(metadata->get("GAIN")->m_value), 42);
+  BOOST_CHECK_EQUAL(*metadata->getAs<double>("GAIN"), 42);
+  BOOST_CHECK_EQUAL(boost::get<std::string>(metadata->get("STRF")->m_value), "A string 'header'");
+  BOOST_CHECK_EQUAL(*metadata->getAs<std::string>("STRF"), "A string 'header'");
+
+  // getAs is lexical, so a numeric keyword also reads as a string and vice versa
+  BOOST_CHECK_EQUAL(*metadata->getAs<std::string>("GAIN"), "42");
+  BOOST_CHECK_EQUAL(*metadata->getAs<int>("GAIN"), 42);
+
+  // Comments live on the entry, so they need get() rather than getAs()
+  BOOST_CHECK_EQUAL(metadata->get("GAIN")->m_extra.at("comment"), "ADU");
+  BOOST_CHECK_EQUAL(metadata->get("STRF")->m_extra.at("comment"), "Some random stuff");
+
+  // A missing keyword is an empty optional, not an exception
+  BOOST_CHECK(!metadata->contains("NOSUCHKEY"));
+  BOOST_CHECK(metadata->get("NOSUCHKEY") == std::nullopt);
+  BOOST_CHECK(metadata->getAs<double>("NOSUCHKEY") == std::nullopt);
+
+  // forEach visits everything, and stops when the visitor says so
+  size_t count = 0;
+  metadata->forEach([&count](const std::string&, const MetadataEntry&) {
+    count++;
+    return true;
+  });
+  BOOST_CHECK_GT(count, 1u);
+
+  size_t stopped = 0;
+  metadata->forEach([&stopped](const std::string&, const MetadataEntry&) {
+    stopped++;
+    return false;
+  });
+  BOOST_CHECK_EQUAL(stopped, 1u);
 }
 
 //-----------------------------------------------------------------------------
@@ -176,35 +285,61 @@ BOOST_FIXTURE_TEST_CASE(write_fits_headers, FitsImageSourceFixture) {
     auto image_source = std::make_shared<FitsImageSource>(temp_path.path().native());
 
     auto metadata = image_source->getMetadata();
-    BOOST_CHECK_EQUAL(boost::get<std::string>(metadata["TEST"].m_value), "toto");
+    BOOST_CHECK_EQUAL(*metadata->getAs<std::string>("TEST"), "toto");
   }
 }
 
 
+BOOST_FIXTURE_TEST_CASE(write_wcs_headers, FitsImageSourceFixture) {
+  // A coordinate system that can be serialized to FITS gets its cards written
+  // out with the image.  This is what gives check images their WCS.
+  auto coord_system = FitsImageSource(wcs_path).getCoordinateSystem();
+
+  {
+    std::make_shared<FitsImageSource>(temp_path.path().native(), 100, 100,
+        ImageTile::FloatImage, coord_system, false, true);
+  }
+
+  TileManager::getInstance()->flush();
+
+  {
+    auto image_source = std::make_shared<FitsImageSource>(temp_path.path().native());
+    auto metadata = image_source->getMetadata();
+
+    BOOST_CHECK(metadata->contains("CTYPE1"));
+    BOOST_CHECK(metadata->contains("CTYPE2"));
+    BOOST_CHECK(metadata->contains("CRPIX1"));
+    BOOST_CHECK(metadata->contains("CRVAL1"));
+
+    // Values as they appear in the wcs_header.fits fixture
+    BOOST_CHECK_EQUAL(*metadata->getAs<std::string>("CTYPE1"), "RA---TPV");
+    BOOST_CHECK_EQUAL(*metadata->getAs<std::string>("CTYPE2"), "DEC--TPV");
+    BOOST_CHECK_CLOSE(*metadata->getAs<double>("CRVAL1"), 231.4664282939, 1e-6);
+    BOOST_CHECK_CLOSE(*metadata->getAs<double>("CRVAL2"), 30.48780336375, 1e-6);
+  }
+}
+
 //-----------------------------------------------------------------------------
 
-BOOST_FIXTURE_TEST_CASE(cube_layer_bounds, FitsImageSourceFixture) {
-  // Create a real cube so both valid boundary layers can be read back.
-  fitsfile* file = nullptr;
-  int status = 0;
-  auto filename = "!" + temp_path.path().native();
-  long axes[] = {1, 1, 3};
-  float pixels[] = {11, 22, 33};
-  fits_create_file(&file, filename.c_str(), &status);
-  fits_create_img(file, FLOAT_IMG, 3, axes, &status);
-  fits_write_img(file, TFLOAT, 1, 3, pixels, &status);
-  fits_close_file(file, &status);
-  BOOST_REQUIRE_EQUAL(status, 0);
+BOOST_FIXTURE_TEST_CASE(write_without_serializable_wcs, FitsImageSourceFixture) {
+  // A coordinate system with no FITS representation is not an error: the image
+  // is written without WCS cards rather than failing.
+  auto coord_system = std::make_shared<NonSerializableCoordinateSystem>();
 
-  auto source = std::make_shared<FitsImageSource>(temp_path.path().native());
-  BOOST_REQUIRE_EQUAL(source->getDepth(), 3);
-  for (int layer : {0, 2}) {
-    source->setLayer(layer);
-    BOOST_CHECK_EQUAL(source->getImageTile(0, 0, 1, 1)->getValue<float>(0, 0), pixels[layer]);
-    BOOST_CHECK_THROW(source->setLayer(-1), Elements::Exception);
-    BOOST_CHECK_THROW(source->setLayer(3), Elements::Exception);
-    // Rejected requests must leave the selected layer unchanged.
-    BOOST_CHECK_EQUAL(source->getImageTile(0, 0, 1, 1)->getValue<float>(0, 0), pixels[layer]);
+  {
+    BOOST_CHECK_NO_THROW(std::make_shared<FitsImageSource>(temp_path.path().native(), 100, 100,
+        ImageTile::FloatImage, coord_system, false, true));
+  }
+
+  TileManager::getInstance()->flush();
+
+  {
+    auto image_source = std::make_shared<FitsImageSource>(temp_path.path().native());
+    auto metadata = image_source->getMetadata();
+
+    BOOST_CHECK(!metadata->contains("CTYPE1"));
+    BOOST_CHECK(!metadata->contains("CRPIX1"));
+    BOOST_CHECK(!metadata->contains("CRVAL1"));
   }
 }
 

@@ -34,6 +34,7 @@ find_package(PythonLibs ${PYTHON_EXPLICIT_VERSION} REQUIRED)
 find_package(Boost 1.53 REQUIRED COMPONENTS python${PYTHON_VERSION_MAJOR}${PYTHON_VERSION_MINOR})
 find_package(OnnxRuntime)
 find_package(Log4CPP REQUIRED)
+find_package(ASDF)
 
 if (${Boost_VERSION} LESS "106700")
     message(WARNING "
@@ -44,6 +45,17 @@ endif ()
 if (${PYTHON_VERSION_MAJOR} VERSION_LESS 3)
     message(DEPRECATION "Python 2 support is deprecated and will be removed (found ${PYTHON_VERSION_STRING})")
 endif ()
+
+# NOTE: these conditions must match SEFramework/CMakeLists.txt, which is where
+# the ASDF sources are actually compiled.  ASDF support additionally requires
+# the libasdf-gwcs plugin with a WCS evaluation backend; SEFramework warns
+# about that case, so stay quiet about it here.
+if(NOT ASDF_FOUND)
+  message("libasdf not found, compiling without ASDF support")
+elseif(ASDF_GWCS_FOUND AND ASDF_GWCS_HAS_AST)
+  add_definitions(-DWITH_ASDF)
+  add_definitions(-DWITH_ASDF_GWCS)
+endif()
 
 #===============================================================================
 # Declare the library dependencies here
@@ -78,6 +90,10 @@ else()
   add_definitions(-DWITH_ML_SEGMENTATION)
   add_definitions(-DWITH_ONNX_MODELS)
 endif()
+
+# Elements installs our Python package under <prefix>/${PYTHON_INSTALL_SUFFIX}, which is only on
+# sys.path when the prefix is a system one. PythonConfig adds it explicitly.
+add_definitions(-DSE_PYTHON_INSTALL_SUFFIX="${PYTHON_INSTALL_SUFFIX}")
 
 elements_add_library(SEImplementation
             src/lib/Background/*.cpp
@@ -129,6 +145,9 @@ elements_add_python_module(SourceXtractorPy
 #                       INCLUDE_DIRS ElementsExamples
 #                       LINK_LIBRARIES ElementsExamples TYPE Boost)
 #===============================================================================
+elements_add_unit_test(ImageMode_test tests/src/Background/ImageMode_test.cpp
+		             LINK_LIBRARIES SEImplementation
+		             TYPE Boost)
 elements_add_unit_test(KappaSigmaBinning_test tests/src/Background/KappaSigmaBinning_test.cpp
 		             LINK_LIBRARIES SEImplementation
 		             TYPE Boost)
@@ -236,6 +255,12 @@ elements_add_unit_test(AssocMode_test tests/src/Plugin/AssocMode/AssocMode_test.
 #  elements_install_scripts()
 #===============================================================================
 elements_install_python_modules()
+
+# Elements globs tests/python/*.py at configure time, so added or removed test
+# modules are not picked up unless that modifications to that directory
+# trigger a reconfigure (arguably a bug in Elements)
+file(GLOB _tests_python_modules CONFIGURE_DEPENDS
+     ${CMAKE_CURRENT_SOURCE_DIR}/tests/python/*.py)
 
 #===============================================================================
 # Add the elements_install_conf_files macro

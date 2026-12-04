@@ -15,62 +15,76 @@
 # You should have received a copy of the GNU Lesser General Public License
 # along with this library; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
-from __future__ import division, print_function
+from __future__ import annotations
 
 import sys
+from collections.abc import Sequence
+from typing import Any, IO, TypeAlias, cast
 
 import _SourceXtractorPy as cpp
 
-from .measurement_images import DataCubeSlice, FitsFile, ImageGroup, MeasurementGroup, \
-    MeasurementImage
-from .model_fitting import ModelFitting, ParameterBase
+from .measurement_images import (
+    AuxFile, DataCubeSlice, FitsFile, ImageGroup, ImageSource,
+    MeasurementGroup, MeasurementImage, Psf, Weight)
+from .model_fitting import FittableParameter, ModelFitting, ParameterBase
+
+
+OutputColumn: TypeAlias = 'FittableParameter | cpp.Aperture | list[FittableParameter] | list[cpp.Aperture]'
+# LATER: It may be possible to implement a special type just for leaf
+# nodes, but in the meantime the is_leaf() requirement is a runtime check
+Target: TypeAlias = MeasurementImage | MeasurementGroup | list[MeasurementImage] | list[MeasurementGroup]
 
 
 class MeasurementConfig:
-    def __init__(self):
-        self._measurement_images = {}
-        self._apertures_for_image = {}
-        self._used_names = set()
-        self._model_fitting_parameter_columns = []
-        self._aperture_columns = []
-        self._column_map = {
+    """The measurement configuration manager"""
+
+    def __init__(self) -> None:
+        self._measurement_images: dict[int, MeasurementImage] = {}
+        self._apertures_for_image: dict[int, cpp.Aperture] = {}
+        self._used_names: set[str] = set()
+        self._model_fitting_parameter_columns: list[tuple[str, FittableParameter]] = []
+        self._aperture_columns: list[tuple[str, cpp.Aperture]] = []
+        self._column_map: dict[type, list[tuple[str, Any]]] = {
             ParameterBase: self._model_fitting_parameter_columns,
             cpp.Aperture: self._aperture_columns
         }
         self._model_fitting = ModelFitting()
 
     @property
-    def apertures_for_image(self):
+    def apertures_for_image(self) -> dict[int, cpp.Aperture]:
         return self._apertures_for_image
 
     @property
-    def measurement_images(self):
+    def measurement_images(self) -> dict[int, MeasurementImage]:
         return self._measurement_images
 
     @property
-    def model_fitting_parameter_columns(self):
+    def model_fitting_parameter_columns(self) -> list[tuple[str, FittableParameter]]:
         return self._model_fitting_parameter_columns
 
     @property
-    def aperture_columns(self):
+    def aperture_columns(self) -> list[tuple[str, cpp.Aperture]]:
         return self._aperture_columns
 
     @property
-    def model_fitting(self):
+    def model_fitting(self) -> ModelFitting:
         return self._model_fitting
 
-    def add_measurement_image(self, image):
+    def add_measurement_image(self, image: MeasurementImage | MeasurementGroup) -> None:
         if isinstance(image, MeasurementImage):
             if image.id not in self._measurement_images:
                 self._measurement_images[image.id] = image
         elif image.is_leaf():
-            for member in image:
+            for member in image.images():
                 self.add_measurement_image(member)
         else:
-            for _, subgroup in image:
+            for _, subgroup in image.subgroups():
                 self.add_measurement_image(subgroup)
 
-    def load_fits_image(self, image, psf=None, weight=None, **kwargs):
+    # LATER: better typing for kwargs passed through to DataCubeSlice
+    def load_fits_image(self, image: str, psf: str | list[str] | None = None,
+                        weight: AuxFile | Sequence[AuxFile] | None = None,
+                        **kwargs: Any) -> ImageGroup:
         """
         Creates an image group with the images of a (possibly multi-HDU) single FITS file.
 
@@ -88,66 +102,38 @@ class MeasurementConfig:
         """
 
         image_file = FitsFile(image)
-        if "image_hdu" in kwargs.keys():
-            image_hdu_list = [kwargs.pop("image_hdu")]
-        else:    
-            image_hdu_list = image_file.hdu_list
-
-        # handles the PSFs
-        if isinstance(psf, list):
-            if len(psf) != len(image_hdu_list):
-                raise ValueError("The number of psf files must match the number of images!")
-            psf_file_list = psf
-            psf_hdu_list = [0] * len(psf_file_list)
+        if "image_hdu" in kwargs:
+            image_hdus = [kwargs.pop("image_hdu")]
         else:
-            if "psf_hdu" in kwargs.keys():
-                psf_hdu_list = [kwargs.pop("psf_hdu")] * len(image_hdu_list) 
-            else:    
-                psf_hdu_list = range(len(image_hdu_list))
-            psf_file_list = [psf] * len(image_hdu_list)
+            image_hdus = image_file.hdu_list
 
-        # handles the weight maps
-        if isinstance(weight, list):
-            if len(weight) != len(image_hdu_list):
-                raise ValueError("The number of weight files must match the number of images!")
-            weight_file_list = weight
-            weight_hdu_list = [0] * len(weight_file_list)
-        elif weight is None:
-            weight_file_list = [None] * len(image_hdu_list)
-            weight_hdu_list = [0] * len(weight_file_list)
-        else:
-            weight_file = FitsFile(weight)
-            if "weight_hdu" in kwargs.keys():
-                weight_hdu_list = [kwargs.pop("weight_hdu")] * len(image_hdu_list)
-            else:
-                weight_hdu_list = weight_file.hdu_list
-                if len(weight_hdu_list) != len(image_hdu_list):
-                    raise ValueError(
-                        "Weight file {!r} contains {} image HDU(s), but {} measurement image(s) were selected "
-                        "from {!r}. Provide one weight HDU per measurement image or set weight_hdu to reuse one."
-                        .format(weight, len(weight_hdu_list), len(image_hdu_list), image)
-                    )
-            weight_file_list = [weight_file] * len(image_hdu_list)
+        measured = [ImageSource(image_file, hdu) for hdu in image_hdus]
+        psfs = Psf.broadcast(psf, measured, kwargs.pop("psf_hdu", None))
+        weights = Weight.broadcast(weight, measured, kwargs.pop("weight_hdu", None))
 
-        image_list = []
-        for hdu, psf_file, psf_hdu, weight_file, weight_hdu in zip(
-                image_hdu_list, psf_file_list, psf_hdu_list, weight_file_list, weight_hdu_list):
-            image_list.append(MeasurementImage(image_file, psf_file, weight_file,
-                                               image_hdu=hdu, psf_hdu=psf_hdu,
-                                               weight_hdu=weight_hdu,
-                                               **kwargs))
+        image_list = [
+            MeasurementImage(image_file, psf_aux.path, weight_aux.file,
+                             image=hdu, psf_hdu=psf_aux.hdu,
+                             weight=weight_aux.selector, **kwargs)
+            for hdu, psf_aux, weight_aux
+            in zip(image_hdus, psfs, weights, strict=True)
+        ]
+
         for img in image_list:
             self._measurement_images[img.id] = img
+
         return ImageGroup(images=image_list)
 
-    def load_fits_images(self, images, psfs=None, weights=None, **kwargs):
+    # LATER: better typing for kwargs passed through to DataCubeSlice
+    def load_fits_images(self, images: str | list[str], psfs: list[str] | None = None,
+                         weights: list[str] | None = None, **kwargs: Any) -> ImageGroup:
         """Creates an image group for the given images.
 
         Parameters
         ----------
         images : list of str
             A list of relative paths to the images FITS files. Can also be single string in which case,
-             this function acts like load_fits_image
+            this function acts like load_fits_image
         psfs : list of str
             A list of relative paths to the PSF FITS files (optional). It must match the length of image_list or be None.
         weights : list of str
@@ -168,30 +154,28 @@ class MeasurementConfig:
             if len(images) == 0:
                 raise ValueError("An empty list passed to load_fits_images")
 
-            psfs = psfs or [None] * len(images)
-            weights = weights or [None] * len(images)
-
-            if not isinstance(psfs, list) or len(psfs) != len(images):
-                raise ValueError("The number of image files and psf files must match!")
-
-            if not isinstance(weights, list) or len(weights) != len(images):
-                raise ValueError("The number of image files and weight files must match!")
+            psf_list = Psf.one_per_image(psfs, len(images))
+            weight_list = Weight.one_per_image(weights, len(images))
 
             groups = []
-            for f, p, w in zip(images, psfs, weights):
-                groups.append(self.load_fits_image(f, p, w, **kwargs))
+            for f, psf_aux, weight_aux in zip(images, psf_list, weight_list,
+                                              strict=True):
+                groups.append(self.load_fits_image(f, psf_aux.path,
+                                                   weight_aux.file, **kwargs))
 
-            image_list = []
+            image_list: list[MeasurementImage] = []
             for g in groups:
-                image_list += g
+                image_list += g.images()
             for img in image_list:
                 self._measurement_images[img.id] = img
             return ImageGroup(images=image_list)
         else:
             return self.load_fits_image(images, psfs, weights, **kwargs)
 
-    def load_fits_data_cube(self, image, psf=None, weight=None, image_cube_hdu=-1,
-                            weight_cube_hdu=-1, **kwargs):
+    # LATER: better typing for kwargs passed through to DataCubeSlice
+    def load_fits_data_cube(self, image: str, psf: str | list[str] | None = None,
+                            weight: str | list[FitsFile] | None = None, image_cube_hdu: int = -1,
+                            weight_cube_hdu: int = -1, **kwargs: Any) -> ImageGroup:
         """
         Creates an image group with the images of a data cube.
 
@@ -204,7 +188,7 @@ class MeasurementConfig:
 
         :param image: The filename of the FITS file containing the image datacube
         :param psf: psf file or list of psf files
-        :param weight: FITS file contianing a weight datacube, a MEF contianing the weights
+        :param weight: FITS file contianing a weight datacube, a MEF containing the weights
              or a list of such files
         :param image_cube_hdu: hdu containing the image datacube, default = first HDU containing image data
         :param weight_cube_hdu: hdu containing the weight datacube, default = first HDU containing image data
@@ -219,115 +203,198 @@ class MeasurementConfig:
         else:
             cube_hdu = image_cube_hdu
 
-        dims = image_cube_file.get_dimensions(cube_hdu)
-        if len(dims) != 3:
-            raise ValueError("Not a data cube!")
-        cube_size = dims[2]
-        image_layer_list = range(cube_size)
+        cube = ImageSource.cube(image_cube_file, cube_hdu)
+        cube_size = cube.dims.depth
+        weights = Weight.broadcast(
+            weight, cube, weight_cube_hdu if weight_cube_hdu >= 0 else None)
+        psfs = Psf.broadcast(psf, cube)
 
-        # handles the PSFs
-        if isinstance(psf, list):
-            if len(psf) != cube_size:
-                raise ValueError("The number of psf files must match the number of images!")
-            psf_file_list = psf
-            psf_hdu_list = [0] * cube_size
-        else:
-            psf_file_list = [psf] * cube_size
-            psf_hdu_list = range(cube_size)
-
-        # handles the weight maps
-        if isinstance(weight, list):
-            if len(weight) != cube_size:
-                raise ValueError("The number of weight files must match the number of images!")
-            weight_file_list = weight
-            weight_hdu_list = [0] * cube_size
-            weight_layer_list = [0] * cube_size
-        elif weight is None:
-            weight_file_list = [None] * cube_size
-            weight_hdu_list = [0] * cube_size
-            weight_layer_list = [0] * cube_size
-        else:
-            weight_fits_file = FitsFile(weight)
-            weight_hdu_list = weight_fits_file.hdu_list
-            if weight_cube_hdu < 0:
-                weight_hdu = weight_hdu_list[0] if weight_hdu_list else None
-            else:
-                weight_hdu = weight_cube_hdu
-
-            weight_dims = weight_fits_file.get_dimensions(weight_hdu) if weight_hdu is not None else ()
-            if len(weight_dims) == 3:
-                # handle weight as data cube
-                if tuple(weight_dims) != tuple(dims):
-                    raise ValueError(
-                        "Weight cube {!r} (HDU {}) has dimensions {}, but measurement cube {!r} (HDU {}) has "
-                        "dimensions {}. The width, height, and depth must match."
-                        .format(weight, weight_hdu, tuple(weight_dims), image, cube_hdu, tuple(dims))
-                    )
-
-                weight_file_list = [weight_fits_file] * cube_size
-                weight_hdu_list = [weight_hdu] * cube_size
-                weight_layer_list = range(cube_size)
-            else:
-                # weight is a FITS without a datacube, assume MEF
-                weight_file_list = [weight_fits_file] * cube_size
-                if len(weight_hdu_list) != cube_size:
-                    raise ValueError(
-                        "Weight file {!r} contains {} image HDU(s), but cube {!r} provides {} measurement image(s). "
-                        "Provide one weight HDU per measurement image."
-                        .format(weight, len(weight_hdu_list), image, cube_size)
-                    )
-                weight_layer_list = [0] * cube_size
-
-        image_list = []
-        for psf_file, psf_hdu, weight_file, weight_hdu, image_layer, weight_layer in zip(
-                psf_file_list, psf_hdu_list, weight_file_list, weight_hdu_list, image_layer_list,
-                weight_layer_list):
-            image_list.append(DataCubeSlice(image_cube_file, psf_file, weight_file,
-                                            image_hdu=cube_hdu, psf_hdu=psf_hdu,
-                                            weight_hdu=weight_hdu,
-                                            image_layer=image_layer, weight_layer=weight_layer,
-                                            **kwargs))
+        image_list = [
+            DataCubeSlice(image_cube_file, psf_aux.path, weight_aux.file,
+                          image=cube_hdu, psf_hdu=psf_aux.hdu,
+                          weight=weight_aux.selector, image_layer=layer,
+                          weight_layer=weight_aux.layer, **kwargs)
+            for layer, psf_aux, weight_aux
+            in zip(range(cube_size), psfs, weights, strict=True)]
 
         for img in image_list:
             self._measurement_images[img.id] = img
+
         return ImageGroup(images=image_list)
 
-    def print_measurement_images(self, file=sys.stderr):
+    # TODO: better typing for kwargs passed through to MeasurementImage
+    def load_image(self, measurement_image: MeasurementImage | str | cpp.ImageFile,
+                   psf_file: str | None = None,
+                   weight_file: str | cpp.ImageFile | None = None,
+                   **kwargs: Any) -> ImageGroup:
+        """Creates an image group holding one already-described image.
+
+        A `MeasurementImage` says everything about one image: which file, which
+        image within it, its weight and PSF, its gain. Pass one, and this only
+        registers it. Anything else is taken as the arguments to build one,
+        which is a convenience rather than the point of the interface.
+
+        Which image within the file is said with the `image` selector, an index
+        or a name; left out it means the file's only image, or the first of
+        several. An ASDF file holding more than one array that could be an
+        image has to be named, since nothing in such a file says which is
+        meant.
+
+        Parameters
+        ----------
+        measurement_image : MeasurementImage or str or ImageFile
+            The image, or a file to build one from
+        psf_file : str
+            A PSF file: a FITS image or a PSFEx model
+        weight_file : str or ImageFile
+            A file containing the pixel weights
+        **kwargs
+            Everything `MeasurementImage` takes, `image`, `weight`, `wcs` and
+            the gain and saturation settings included
+
+        Returns
+        -------
+        ImageGroup
+            A group holding the single image
+
+        Raises
+        ------
+        TypeError
+            If a `MeasurementImage` is given along with arguments to build one
+
+        See Also
+        --------
+        load_images : several already-described images
+        data_cube_slices : one image per layer of a data cube
+        load_fits_image : every image HDU of one FITS file
+        """
+
+        image = _as_measurement_image(measurement_image, psf_file,
+                                      weight_file, kwargs)
+        self._measurement_images[image.id] = image
+        return ImageGroup(images=[image])
+
+    # TODO: better typing for kwargs passed through to MeasurementImage
+    def load_images(self,
+                    measurement_images: Sequence[MeasurementImage] | str | list[str],
+                    psf_files: list[str] | None = None,
+                    weight_files: list[str] | None = None,
+                    **kwargs: Any) -> ImageGroup:
+        """Creates an image group out of several already-described images.
+
+        Pass `MeasurementImage` objects and this only registers them, which is
+        how images that differ from one another are described -- each carries
+        its own selector, weight and gain. Passing filenames instead builds one
+        image from each, with everything in `kwargs` applying to all of them,
+        so a selector given that way has to name an image every file holds.
+
+        Parameters
+        ----------
+        measurement_images : sequence of MeasurementImage, or str, or list of str
+            The images, or files to build one from each
+        psf_files : list of str
+            PSF files, one per image, or None
+        weight_files : list of str
+            Weight files, one per image, or None
+
+        Returns
+        -------
+        ImageGroup
+            A group holding one image per entry
+
+        Raises
+        ------
+        ValueError
+            If a list of psf or weight files does not match the number of images
+
+        See Also
+        --------
+        load_image : one image
+        data_cube_slices : one image per layer of a data cube
+        """
+
+        entries = (measurement_images
+                   if isinstance(measurement_images, (list, tuple))
+                   else [measurement_images])
+        if len(entries) == 0:
+            raise ValueError("An empty list passed to load_images")
+
+        psf_list = Psf.one_per_image(psf_files, len(entries))
+        weight_list = Weight.one_per_image(weight_files, len(entries))
+
+        image_list: list[MeasurementImage] = []
+        for entry, psf_aux, weight_aux in zip(entries, psf_list, weight_list,
+                                              strict=True):
+            image_list.append(_as_measurement_image(entry, psf_aux.path,
+                                                    weight_aux.file, dict(kwargs)))
+
+        for image in image_list:
+            self._measurement_images[image.id] = image
+
+        return ImageGroup(images=image_list)
+
+    # TODO: better typing for kwargs passed through to DataCubeSlice
+    def load_data_cube(self, image_file: str,
+                       psf_file: str | None = None,
+                       weight_file: str | cpp.ImageFile | None = None,
+                       **kwargs: Any) -> ImageGroup:
+        """Creates an image group with the layers of a data cube.
+
+        A convenience for ``load_images(data_cube_slices(...))``; see
+        `data_cube_slices` for what the layers become and how the weights are
+        matched to them.
+
+        Returns
+        -------
+        ImageGroup
+            A group holding one image per layer
+
+        See Also
+        --------
+        data_cube_slices : the slices this loads, which can be built and
+            adjusted individually instead
+        """
+
+        return self.load_images(
+            data_cube_slices(image_file, psf_file, weight_file, **kwargs))
+
+    def print_measurement_images(self, file: IO[str] | None = None) -> None:
         """
         Print a human-readable representation of the configured measurement images.
 
         Parameters
         ----------
         file : file object
-            Where to print the representation. Defaults to sys.stderr
+            Where to print the representation. Defaults to `sys.stderr`
         """
+        file = file or sys.stderr
         print('Measurement images:', file=file)
         for i in self._measurement_images:
             im = self._measurement_images[i]
-            print('Image {}'.format(i), file=file)
-            print('      File: {}'.format(im.file), file=file)
-            print('       PSF: {}'.format(im.psf_file), file=file)
-            print('    Weight: {}'.format(im.weight_file), file=file)
+            print(f'Image {i}', file=file)
+            print(f'      File: {im.file}', file=file)
+            print(f'       PSF: {im.psf_file}', file=file)
+            print(f'    Weight: {im.weight_file}', file=file)
 
-    def add_aperture_photometry(self, target, apertures):
+    def add_aperture_photometry(self, target: Target, apertures: float | list[float]) -> list[cpp.Aperture]:
         """
         Flux measurement from the image above the background inside a circular aperture.
 
         Parameters
         ----------
-        target : MeasurementImage object, or leaf MeasurementGroup object with a single image, or a list of either
+        target : MeasurementImage, MeasurementGroup, or list
             Target images on which to measure the aperture photometry. Leaf MeasurementGroup with a single image
-            are accepted as a convenience.
+            are accepted as a convenience, and may be a list of either.
 
-        apertures : float, or list of float
+        apertures : float or list of float
             Diameter of the aperture. As different MeasurementImage may not be aligned, nor have equivalent pixel size,
             the aperture is interpreted as diameter in pixels of a circle on the detection image.
             A transformation will be applied for each frame, so the covered area is equivalent.
 
         Returns
         -------
-        list of Aperture objects
-            An Aperture object is an internal representation of a property on the measurement frame that contains the
+        list[Aperture]
+            An `Aperture` object is an internal representation of a property on the measurement frame that contains the
             apertures. To actually get the measurements on the output catalog, you need to add explicitly them to the
             output.
 
@@ -353,52 +420,62 @@ class MeasurementConfig:
         >>>     all_apertures.extend(context.add_aperture_photometry(img, [5, 10, 20]))
         >>> context.add_output_column('aperture', all_apertures)
         """
-        if not isinstance(target, list):
-            target = [target]
-        if not isinstance(apertures, list):
+        if isinstance(target, list):
+            target_list = target
+        else:
+            target_list = cast(list[MeasurementImage] | list[MeasurementGroup], [target])
+
+        if isinstance(apertures, list):
+            apertures_list = apertures
+        else:
             apertures = [apertures]
 
         apertures = [float(a) for a in apertures]
         outputs = []
 
-        for t in target:
+        for t in target_list:
             if isinstance(t, MeasurementGroup):
                 if not t.is_leaf():
                     raise Exception('The MeasurementGroup is not a leaf')
                 elif len(t) != 1:
-                    raise Exception('The MeasurementGroup contains {} images'.format(len(t)))
-                t = [i for i in t][0]
-
-            if not isinstance(t, MeasurementImage):
-                raise Exception(
-                    'Only MeasurementImage supported as targets, got {}'.format(type(t)))
+                    raise Exception(f'The MeasurementGroup contains {len(t)} images')
+                img = next(iter(t))
             else:
-                if t.id in self._apertures_for_image:
-                    raise Exception('Apertures already set for the image {}'.format(t.id))
-                self._apertures_for_image[t.id] = cpp.Aperture(apertures)
-                outputs.append(self._apertures_for_image[t.id])
+                img = t
+
+            if not isinstance(img, MeasurementImage):
+                raise Exception(
+                    f'Only MeasurementImage supported as targets, got {type(img)}')
+            else:
+                if img.id in self._apertures_for_image:
+                    raise Exception(f'Apertures already set for the image {img.id}')
+                self._apertures_for_image[img.id] = cpp.Aperture(apertures_list)
+                outputs.append(self._apertures_for_image[img.id])
 
         return outputs
 
-    def print_output_columns(self, file=sys.stderr):
+    def print_output_columns(self, file: IO[str] | None = None) -> None:
         """
         Print a human-readable representation of the configured output columns.
 
         Parameters
         ----------
         file : file object
-            Where to print the representation. Defaults to sys.stderr
+            Where to print the representation. Defaults to `sys.stderr`
         """
+        file = file or sys.stderr
+
         if self._model_fitting_parameter_columns:
             print('Model fitting parameter outputs:', file=file)
-            for n, ids in self._model_fitting_parameter_columns:
-                print('    {} : {}'.format(n, ids), file=file)
+            for name, param_ids in self._model_fitting_parameter_columns:
+                print(f'    {name} : {param_ids}', file=file)
+
         if self._aperture_columns:
             print('Aperture outputs:', file=file)
-            for n, ids in self._aperture_columns:
-                print('    {} : {}'.format(n, ids), file=file)
+            for name, aper_ids in self._aperture_columns:
+                print(f'    {name} : {aper_ids}', file=file)
 
-    def add_output_column(self, name, params):
+    def add_output_column(self, name: str, params: OutputColumn) -> None:
         """
         Add a new set of columns to the output catalog.
 
@@ -423,22 +500,116 @@ class MeasurementConfig:
         model_fitting.ParameterBase
         """
         if name in self._used_names:
-            raise ValueError('Column {} is already set'.format(name))
-        if not isinstance(params, list):
-            params = [params]
-        if not params:
-            raise ValueError('Output column {} requires at least one parameter'.format(name))
+            raise ValueError(f'Column {name} is already set')
+
+        if isinstance(params, list):
+            params_list = params
+        else:
+            params_list = cast(list[FittableParameter] | list[cpp.Aperture], [params])
+
+        del params  # use params_list instead
+
+        if not params_list:
+            raise ValueError(f'Output column {name} requires at least one parameter')
 
         for base, columns in self._column_map.items():
-            if all(isinstance(param, base) for param in params):
+            if all(isinstance(param, base) for param in params_list):
                 if base is ParameterBase:
-                    for param in params:
-                        self.model_fitting._register_parameter(param)
-                columns.append((name, params))
+                    for param in params_list:
+                        self.model_fitting._register_parameter(cast(FittableParameter, param))
+                columns.append((name, params_list))
                 self._used_names.add(name)
                 return
 
-        raise TypeError('Output column {} requires all model-fitting parameters or all apertures'.format(name))
+        raise TypeError(f'Output column {name} requires all model-fitting parameters or all apertures')
 
 
 global_measurement_config = MeasurementConfig()
+"""Single `MeasurementConfig` instance used by the global functions"""
+
+
+def data_cube_slices(image_file: str, psf_file: str | list[str] | None = None,
+                     weight_file: str | cpp.ImageFile | list[str] | None = None,
+                     **kwargs: Any) -> list[DataCubeSlice]:
+    """One `DataCubeSlice` per layer of a data cube, of any supported format.
+
+    An array of three dimensions is a data cube whichever file it came from,
+    its slowest-changing axis being the layers, and each layer is measured as
+    a separate image.
+
+    The weights are a sequence of arrays matched in order to the layers: a list
+    of files, one file holding a matching cube, or one file holding as many
+    arrays. A single array is shared by every layer when selected with
+    ``weight``. Layers
+    needing weights unrelated to each other are described by building the
+    slices individually instead.
+
+    Parameters
+    ----------
+    image_file : str
+        The file containing the image cube
+    psf_file : str or list of str
+        A PSF file shared by every layer, or one per layer
+    weight_file : str, ImageFile, or list of str
+        Where the weights come from, in any of the shapes above
+    **kwargs
+        Everything `DataCubeSlice` takes, the `image` and `weight` selectors
+        included
+
+    Returns
+    -------
+    list of DataCubeSlice
+        One per layer, in order
+
+    Raises
+    ------
+    ValueError
+        If the selected array is not a data cube, or if the weights or PSFs do
+        not amount to one per layer.
+
+    See Also
+    --------
+    MeasurementConfig.load_data_cube : loads these in one call
+    """
+
+    kwargs.setdefault('fits_compat', False)
+    cube = ImageSource.cube(image_file, kwargs.get('image'))
+    depth = cube.dims.depth
+    weights = Weight.broadcast(weight_file, cube, kwargs.pop('weight', None))
+    psfs = Psf.broadcast(psf_file, cube, kwargs.pop('psf_hdu', None))
+
+    return [
+        DataCubeSlice(image_file, psf_aux.path, weight_aux.file,
+                      image_layer=layer, psf_hdu=psf_aux.hdu,
+                      weight=weight_aux.selector,
+                      weight_layer=weight_aux.layer, **kwargs)
+        for layer, psf_aux, weight_aux
+        in zip(range(depth), psfs, weights, strict=True)
+    ]
+
+
+def _as_measurement_image(image: MeasurementImage | str | cpp.ImageFile,
+                          psf_file: str | None,
+                          weight_file: str | cpp.ImageFile | None,
+                          kwargs: dict[str, Any]) -> MeasurementImage:
+    """
+    Take an already-described image, or build one from the arguments
+
+    Raises
+    ------
+    TypeError
+        If an image is given along with arguments that would build one, since
+        it already says everything they would.
+    """
+
+    if not isinstance(image, MeasurementImage):
+        # A file read through this interface is not given the FITS-specific
+        # behaviour that MeasurementImage keeps for the load_fits_* functions
+        kwargs.setdefault('fits_compat', False)
+        return MeasurementImage(image, psf_file, weight_file, **kwargs)
+
+    if psf_file is not None or weight_file is not None or kwargs:
+        raise TypeError(f'{type(image).__name__} already describes its image; '
+                        f'pass either one of those or the arguments to build it')
+
+    return image
