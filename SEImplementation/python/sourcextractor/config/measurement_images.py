@@ -21,6 +21,7 @@ import os
 import re
 import sys
 from collections.abc import Iterator, Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, ClassVar, IO, Literal, TypeAlias, overload
 
 import _SourceXtractorPy as cpp
@@ -33,7 +34,11 @@ if TYPE_CHECKING:
 
 
 class FitsFile(cpp.FitsFile):
-    def __init__(self, filename: str) -> None:
+    def __init__(self, filename: str | Path) -> None:
+        if not isinstance(filename, str):
+            # The underlying C++ class does not recognize pathlib paths
+            filename = str(filename)
+
         super().__init__(filename)
         self.hdu_list = list(self.image_hdus)
 
@@ -176,8 +181,8 @@ class MeasurementImage(cpp.MeasurementImage, CheckBoostProperties):
         If True, the PSF will be renormalized to have a total flux of 1.0. Default True
     """
 
-    def __init__(self, fits_file: str | FitsFile, psf_file: str | None = None,
-                 weight_file: str | FitsFile | None = None,
+    def __init__(self, fits_file: str | Path | FitsFile, psf_file: str | Path | None = None,
+                 weight_file: str | Path | FitsFile | None = None,
                  gain: float | None = None, gain_keyword: str = 'GAIN',
                  saturation: float | None = None, saturation_keyword: str = 'SATURATE',
                  flux_scale: float | None = None, flux_scale_keyword: str = 'FLXSCALE',
@@ -194,7 +199,7 @@ class MeasurementImage(cpp.MeasurementImage, CheckBoostProperties):
             file_path = fits_file.filename
         else:
             hdu_list = FitsFile(fits_file)
-            file_path = fits_file
+            file_path = str(fits_file)
 
         if isinstance(weight_file, FitsFile):
             weight_file = weight_file.filename

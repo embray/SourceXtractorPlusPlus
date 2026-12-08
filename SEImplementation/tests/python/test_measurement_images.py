@@ -1,9 +1,16 @@
+from pathlib import Path
+
 from pytest import raises
 
-from sourcextractor.config.measurement_images import MeasurementImage
+from sourcextractor.config.measurement_images import FitsFile, MeasurementImage
 
 
 class TestMeasurementImage:
+    def test_fits_file_accepts_pathlib_path(self, fits_with_primary) -> None:
+        path = Path(fits_with_primary)
+        fits = FitsFile(path)
+        assert fits.filename == str(path)
+
     def test_property_setters(self, fits_with_primary) -> None:
         """Test functionality of the CheckBoostProperties mixin"""
 
