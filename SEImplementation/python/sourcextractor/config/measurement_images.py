@@ -106,14 +106,32 @@ class CheckBoostProperties:
 
         def checked_fset(self: Any, value: Any) -> None:
             expected = type(fget(self))
-            # bool is a subclass of int, so exclude it explicitly; an int,
-            # however, is accepted where a float would be
-            if (isinstance(value, bool) is not (expected is bool) or
-                    not isinstance(value, (int, expected) if expected is float else expected)):
+            raise_error = False
+
+            if expected is bool and not isinstance(value, bool):
+                # If the expected value is of type bool, should accept only
+                # bool explicitly and not other truthy values; an exception
+                # (as discovered via the litmus tests) that historically,
+                # passing 1/0 as bool values has been accepted, so allow that
+                # exception, but strictly
+                if isinstance(value, int):
+                    if value in (0, 1):
+                        value = bool(value)
+                    else:
+                        raise_error = True
+            elif expected is int and isinstance(value, bool):
+                # But don't accept a boolean where an int is expected
+                raise_error = True
+            elif not isinstance(value, expected):
+                if expected is float and isinstance(value, int):
+                    pass
+                else:
+                    raise_error = True
+
+            if raise_error:
                 raise TypeError(f'Expecting {expected.__name__} for {name}, '
                                 f'got {type(value).__name__}')
 
-            # At this point is only int or float
             if expected is float:
                 value = float(value)
 

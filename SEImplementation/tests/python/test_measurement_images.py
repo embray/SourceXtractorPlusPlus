@@ -18,6 +18,16 @@ class TestMeasurementImage:
         # weight_absolute expects a bool, strictly
         with raises(TypeError, match='Expecting bool for weight_absolute, got int'):
             im.weight_absolute = 3
+
+        # unless it's passed 1 or 0--this is allowed for backwards compat
+        im.weight_absolute = 1
+        assert im.weight_absolute is True
+        im.weight_absolute = 0
+        assert im.weight_absolute is False
+
+        # weight_absolute expects a bool, strictly
+        with raises(TypeError, match='Expecting bool for weight_absolute, got int'):
+            im.weight_absolute = 3
         # image_hdu expects an int, strict
         with raises(TypeError, match='Expecting int for image_hdu, got bool'):
             im.image_hdu = False
