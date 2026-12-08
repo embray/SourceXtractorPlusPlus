@@ -35,7 +35,7 @@ except ImportError:
 from astropy import units as u
 from astropy.coordinates import SkyCoord
 
-from .measurement_images import MeasurementGroup
+from .measurement_images import ImageGroup, MeasurementGroup
 
 
 class SourceInfo(Protocol):
@@ -1367,7 +1367,8 @@ class ModelFitting:
         self.params_dict["show_fitting_areas"] = show_fitting_areas
 
 
-def print_model_fitting_info(group: MeasurementGroup, show_params: bool = False, prefix: str = '',
+def print_model_fitting_info(group: ImageGroup | MeasurementGroup,
+                             show_params: bool = False, prefix: str = '',
                              file: IO[str] | None = None) -> None:
     """
     Print a human-readable representation of the configured models.
@@ -1385,10 +1386,11 @@ def print_model_fitting_info(group: MeasurementGroup, show_params: bool = False,
     """
     file = file or sys.stderr
 
-    if group.models:
+    if isinstance(group, MeasurementGroup) and group.models:
         print(f'{prefix}Models:', file=file)
         for m in group.models:
             print(f'{prefix}  {m.to_string(show_params)}', file=file)
+
     for x in group:
         if isinstance(x, tuple):
             print(f'{prefix}{x[0]}:', file=file)
